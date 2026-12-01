@@ -1,0 +1,15 @@
+{
+  "name": "gifdrop-server",
+  "version": "1.0.0",
+  "description": "Server dei canali di GifDrop: inoltra GIF, video, suoni e chat a tutti i membri di un canale.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

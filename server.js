@@ -11,9 +11,13 @@ const { WebSocketServer } = require('ws');
 const PORT = Number(process.env.PORT) || 8787;
 const MAX_MEMBERS = 25;
 const CHAT_KEEP = 50;
-const KINDS = new Set(['gif', 'video', 'audio', 'youtube']);
+const KINDS = new Set(['gif', 'video', 'audio', 'youtube', 'sticker']);
 const ALLOW_MODES = new Set(['all', 'gif', 'gif-audio']);
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+// Sticker personali: il file viaggia nel messaggio e viene solo inoltrato, mai salvato.
+const STICKER_MIME = new Set(['image/png', 'image/gif', 'image/webp', 'image/jpeg']);
+const STICKER_MAX = 3 * 1024 * 1024;
+const STICKER_BYTES_PER_MIN = 25 * 1024 * 1024;
 
 const rooms = new Map();
 
@@ -21,7 +25,7 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
   res.end(`GifDrop server attivo - canali: ${rooms.size}\n`);
 });
-const wss = new WebSocketServer({ server, maxPayload: 32 * 1024 });
+const wss = new WebSocketServer({ server, maxPayload: 6 * 1024 * 1024 });
 
 function newCode() {
   for (;;) {
@@ -96,8 +100,22 @@ function limited(ws, key, max, ms) {
   return false;
 }
 
+// Quanti byte di sticker ha inviato questa persona nell'ultimo minuto.
+function tooManyBytes(ws, n) {
+  const now = Date.now();
+  ws.bytes = (ws.bytes || []).filter((b) => now - b.t < 60000);
+  const sum = ws.bytes.reduce((a, b) => a + b.n, 0);
+  if (sum + n > STICKER_BYTES_PER_MIN) return true;
+  ws.bytes.push({ t: now, n });
+  return false;
+}
+
 function validItem(it) {
   if (!it || typeof it !== 'object' || !KINDS.has(it.kind)) return null;
+  if (it.kind === 'sticker') {
+    if (!/^[a-f0-9]{64}$/.test(String(it.hash || '')) || !STICKER_MIME.has(it.mime)) return null;
+    return { kind: 'sticker', hash: it.hash, mime: it.mime, title: clean(it.title, 60) || 'Sticker', source: 'Sticker' };
+  }
   const url = String(it.url || '');
   if (url.length > 2048 || !/^https?:\/\//i.test(url)) return null;
   const out = { kind: it.kind, url, title: clean(it.title, 120), source: clean(it.source, 30) };
@@ -113,8 +131,9 @@ function validItem(it) {
 
 function allowed(room, ws, item) {
   if (room.owner === ws.id || room.allow === 'all') return true;
-  if (room.allow === 'gif') return item.kind === 'gif';
-  if (room.allow === 'gif-audio') return item.kind === 'gif' || item.kind === 'audio';
+  const image = item.kind === 'gif' || item.kind === 'sticker';
+  if (room.allow === 'gif') return image;
+  if (room.allow === 'gif-audio') return image || item.kind === 'audio';
   return true;
 }
 
@@ -170,10 +189,30 @@ wss.on('connection', (ws) => {
         const item = validItem(m.item);
         if (!item) return send(ws, { type: 'error', message: 'Contenuto non valido' });
         if (!allowed(room, ws, item)) return send(ws, { type: 'error', message: 'Il proprietario del canale non permette questo tipo di contenuto' });
+        let data = null;
+        if (item.kind === 'sticker') {
+          if (typeof m.data !== 'string' || m.data.length > Math.ceil(STICKER_MAX / 3) * 4 + 4) {
+            return send(ws, { type: 'error', message: 'Sticker troppo grande (massimo 3 MB)' });
+          }
+          const buf = Buffer.from(m.data, 'base64');
+          if (!buf.length || buf.length > STICKER_MAX || crypto.createHash('sha256').update(buf).digest('hex') !== item.hash) {
+            return send(ws, { type: 'error', message: 'Sticker non valido' });
+          }
+          if (tooManyBytes(ws, buf.length)) return send(ws, { type: 'error', message: 'Troppi sticker in un minuto, aspetta un attimo' });
+          data = m.data;
+        }
         const from = { id: ws.id, name: ws.name };
         const at = Date.now();
-        pushChat(room, { t: 'play', from, item, at });
-        broadcast(room, { type: 'play', from, item, at });
+        pushChat(room, { t: 'play', from, item, at }); // nella cronologia mai il file, solo i dati
+        const msg = { type: 'play', from, item, at };
+        if (!data) {
+          broadcast(room, msg);
+        } else {
+          // il mittente ha già il file: a lui arriva il messaggio senza
+          const withData = JSON.stringify({ ...msg, data });
+          const without = JSON.stringify(msg);
+          for (const c of room.clients) if (c.readyState === 1) c.send(c === ws ? without : withData);
+        }
         break;
       }
       case 'chat': {
